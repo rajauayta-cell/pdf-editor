@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Pro PDF Editor</title>
+
+<!-- Libraries -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.10.377/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/4.5.0/fabric.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+
+<style>
+  body {
+    font-family: Arial, sans-serif;
+    margin: 0;
+    background: #f4f6f8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  #toolbar {
+    width: 100%;
+    max-width: 1000px;
+    background: #ffffff;
+    padding: 10px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: center;
+    margin: 15px 0;
+  }
+
+  button, select, input[type="color"] {
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: none;
+    cursor: pointer;
+    font-size: 14px;
+  }
+
+  button {
+    background: #007bff;
+    color: white;
+  }
+
+  button:hover { background: #0056b3; }
+
+  #pdf-container {
+    width: 100%;
+    max-width: 1000px;
+  }
+
+  .page-wrapper {
+    position: relative;
+    margin-bottom: 20px;
+    border: 2px solid transparent;
+    background: white;
+  }
+
+  .page-wrapper.active {
+    border-color: #007bff;
+  }
+
+  canvas { width: 100%; height: auto; }
+
+  .annotation-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+  }
+</style>
+</head>
+<body>
+
+<input type="file" id="pdf-upload" accept="application/pdf" style="margin-top:15px" />
+
+<div id="toolbar" style="display:none">
+  <button onclick="addText()">Text</button>
+  <button onclick="addHighlight()">Highlight</button>
+  <button onclick="toggleDraw()">Draw</button>
+  <button onclick="addSignature()">Signature</button>
+  <button onclick="undo()">Undo</button>
+  <button onclick="redo()">Redo</button>
+  <button onclick="zoomIn()">Zoom +</button>
+  <button onclick="zoomOut()">Zoom -</button>
+  <input type="color" id="colorPicker" value="#000000" />
+  <button onclick="deleteSelected()">Delete</button>
+  <button onclick="downloadEditedPDF()">Download</button>
+</div>
+
+<div id="pdf-container"></div>
+
+<script>
+let pdfDoc = null;
+let originalPDFBytes = null;
+let scale = 1.5;
+let activeFabricIndex = 0;
+
+let canvases = [];
+let fabricCanvases = [];
+let historyStack = [];
+let redoStack = [];
+
+const uploadInput = document.getElementById("pdf-upload");
+uploadInput.addEventListener("change", handleFileUpload);
+
+async function handleFileUpload(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  originalPDFBytes = await file.arrayBuffer();
+
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(originalPDFBytes) });
+  pdfDoc = await loadingTask.promise;
+
+  document.getElementById("toolbar").style.display = "flex";
+  document.getElementById("pdf-container").innerHTML = "";
+
+  canvases = [];
+  fabricCanvases = [];
+
+  for (let i = 1; i <= pdfDoc.numPages; i++) {
+    await renderPage(i);
+  }
+}
+
+async function renderPage(pageNum) {
+  const page = await pdfDoc.getPage(pageNum);
+  const viewport = page.getViewport({ scale });
+
+  const wrapper = document.createElement("div");
+  wrapper.className = "page-wrapper";
+  wrapper.style.width = viewport.width + "px";
+  wrapper.style.height = viewport.height + "px";
+
+  const pdfCanvas = document.createElement("canvas");
+  pdfCanvas.width = viewport.width;
+  pdfCanvas.height = viewport.height;
+
+  const ctx = pdfCanvas.getContext("2d");
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  const annotationCanvas = document.createElement("canvas");
+  annotationCanvas.className = "annotation-canvas";
+  annotationCanvas.width = viewport.width;
+  annotationCanvas.height = viewport.height;
+
+  const fabricCanvas = new fabric.Canvas(annotationCanvas, {
+    isDrawingMode: false,
+    selection: true
+  });
+
+  const index = fabricCanvases.length;
+
+  wrapper.addEventListener("click", () => {
+    document.querySelectorAll(".page-wrapper").forEach(w => w.classList.remove("active"));
+    wrapper.classList.add("active");
+    activeFabricIndex = index;
+  });
+
+  fabricCanvas.on("object:added", saveHistory);
+  fabricCanvas.on("object:modified", saveHistory);
+  fabricCanvas.on("object:removed", saveHistory);
+
+  wrapper.appendChild(pdfCanvas);
+  wrapper.appendChild(annotationCanvas);
+  document.getElementById("pdf-container").appendChild(wrapper);
+
+  canvases.push(pdfCanvas);
+  fabricCanvases.push(fabricCanvas);
+
+  if (index === 0) wrapper.classList.add("active");
+}
+
+function getCanvas() {
+  return fabricCanvases[activeFabricIndex];
+}
+
+// ================= FEATURES =================
+
+function addText() {
+  const canvas = getCanvas();
+  const color = document.getElementById("colorPicker").value;
+
+  const text = new fabric.Textbox("Edit text", {
+    left: 60,
+    top: 60,
+    width: 200,
+    fill: color,
+    fontSize: 20,
+    borderColor: "#007bff",
+    cornerColor: "#007bff",
+    transparentCorners: false
+  });
+
+  canvas.add(text);
+  canvas.setActiveObject(text);
+  text.enterEditing();
+}
+
+function addHighlight() {
+  const canvas = getCanvas();
+
+  const rect = new fabric.Rect({
+    left: 60,
+    top: 60,
+    width: 220,
+    height: 50,
+    fill: "rgba(255,255,0,0.35)"
+  });
+
+  canvas.add(rect);
+}
+
+function toggleDraw() {
+  const canvas = getCanvas();
+  canvas.isDrawingMode = !canvas.isDrawingMode;
+}
+
+function addSignature() {
+  const canvas = getCanvas();
+
+  const sig = new fabric.Text("Sign", {
+    left: 80,
+    top: 80,
+    fontFamily: "cursive",
+    fontSize: 32
+  });
+
+  canvas.add(sig);
+}
+
+function deleteSelected() {
+  const canvas = getCanvas();
+  const obj = canvas.getActiveObject();
+  if (obj) canvas.remove(obj);
+}
+
+// ================= UNDO / REDO =================
+
+function saveHistory() {
+  const canvas = getCanvas();
+  historyStack.push(JSON.stringify(canvas));
+  redoStack = [];
+}
+
+function undo() {
+  const canvas = getCanvas();
+  if (historyStack.length < 2) return;
+
+  redoStack.push(historyStack.pop());
+  canvas.loadFromJSON(historyStack[historyStack.length - 1], () => canvas.renderAll());
+}
+
+function redo() {
+  const canvas = getCanvas();
+  if (!redoStack.length) return;
+
+  const state = redoStack.pop();
+  historyStack.push(state);
+  canvas.loadFromJSON(state, () => canvas.renderAll());
+}
+
+// ================= ZOOM =================
+
+function zoomIn() { scale += 0.25; rerender(); }
+function zoomOut() { scale = Math.max(0.5, scale - 0.25); rerender(); }
+
+async function rerender() {
+  if (!pdfDoc) return;
+  document.getElementById("pdf-container").innerHTML = "";
+  canvases = [];
+  fabricCanvases = [];
+
+  for (let i = 1; i <= pdfDoc.numPages; i++) {
+    await renderPage(i);
+  }
+}
+
+// ================= DOWNLOAD =================
+
+async function downloadEditedPDF() {
+  if (!originalPDFBytes) return;
+
+  const pdfDocLib = await PDFLib.PDFDocument.load(originalPDFBytes);
+
+  for (let i = 0; i < fabricCanvases.length; i++) {
+    const fabricCanvas = fabricCanvases[i];
+    if (i >= pdfDocLib.getPageCount()) continue;
+
+    const page = pdfDocLib.getPage(i);
+    const { height } = page.getSize();
+
+    const coordScale = 72 / (72 * scale);
+
+    const objects = fabricCanvas.getObjects();
+
+    for (const obj of objects) {
+      if (obj.type === "textbox" || obj.type === "text") {
+        const font = await pdfDocLib.embedFont(PDFLib.StandardFonts.Helvetica);
+
+        page.drawText(obj.text, {
+          x: obj.left * coordScale,
+          y: height - (obj.top + obj.height) * coordScale,
+          size: obj.fontSize * coordScale,
+          font,
+          color: PDFLib.rgb(0,0,0)
+        });
+      }
+
+      if (obj.type === "rect") {
+        page.drawRectangle({
+          x: obj.left * coordScale,
+          y: height - (obj.top + obj.height) * coordScale,
+          width: obj.width * coordScale,
+          height: obj.height * coordScale,
+          color: PDFLib.rgb(1,1,0),
+          opacity: 0.35
+        });
+      }
+    }
+  }
+
+  const pdfBytes = await pdfDocLib.save();
+  downloadBytes(pdfBytes, "edited.pdf");
+}
+
+function downloadBytes(bytes, fileName) {
+  const blob = new Blob([bytes], { type: "application/pdf" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = fileName;
+  link.click();
+}
+</script>
+</body>
+</html>
